@@ -50,7 +50,7 @@ if st.button("🚀 रेडीमेड व्हिडिओ तयार क�
         with st.spinner("AI मॉडेल्स सुरू होत आहेत (पहिल्यांदा १ मिनिट लागेल)..."):
             whisper_model, sd_pipe = load_models()
             genai.configure(api_key=gemini_api_key)
-            gemini = genai.GenerativeModel('gemini-2.5-flash')
+            gemini = genai.GenerativeModel('gemini-3.5-flash-lite')
 
 
         with open("input_audio.mp3", "wb") as f:
