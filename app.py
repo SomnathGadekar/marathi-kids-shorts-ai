@@ -2,11 +2,10 @@ import streamlit as st
 import whisper
 import google.generativeai as genai
 import torch
-from diffusers import StableDiffusionPipeline
+from diffusers import AutoPipelineForText2Image
 from moviepy.editor import ImageClip, AudioFileClip, TextClip, CompositeVideoClip, concatenate_videoclips
 import os
 import json
-import random
 
 # --- 1. PAGE SETUP ---
 st.set_page_config(page_title="Marathi Kids Shorts AI", page_icon="🎬", layout="centered")
@@ -20,8 +19,8 @@ gemini_api_key = st.sidebar.text_input("तुमची Gemini API Key टाक
 art_style = st.sidebar.selectbox(
     "ॲनिमेशन स्टाईल निवडा (दररोज नवीन निवडा):",
     [
-        "3D Pixar Disney cute cartoon illustration, vibrant colors, expressive characters, soft cinematic lighting",
-        "Indian traditional watercolor children storybook illustration, warm bright colors, detailed background",
+        "3D Pixar Disney cute cartoon illustration, vibrant colors, expressive characters, cinematic lighting",
+        "Indian traditional watercolor children storybook illustration, warm bright colors, detailed art",
         "Cute 2D vector flat animation style for kids, bright cheerful colors, clean lines",
         "Claymation stop-motion cute character style, soft studio lighting, detailed texture"
     ]
@@ -31,11 +30,11 @@ art_style = st.sidebar.selectbox(
 @st.cache_resource
 def load_models():
     whisper_model = whisper.load_model("base")
-    # DreamShaper-8 produces much better kid-friendly illustrations than basic SD 1.5
-    pipe = StableDiffusionPipeline.from_pretrained(
-        "Lykon/dreamshaper-8",
+    # SDXL-Turbo understands complex actions (like water in beak, running animals) much better & faster
+    pipe = AutoPipelineForText2Image.from_pretrained(
+        "stabilityai/sdxl-turbo",
         torch_dtype=torch.float16,
-        safety_checker=None
+        variant="fp16"
     ).to("cuda")
     return whisper_model, pipe
 
@@ -47,14 +46,14 @@ audio_file = st.file_uploader(
 custom_script = st.text_area(
     "२. अचूक मराठी स्क्रिप्ट (प्रत्येक ओळ नवीन ओळीवर टाका):", 
     height=180,
-    placeholder="एका सुंदर जंगलात एक छोटासा पक्षी राहत होता.\nएकदा जंगलात अचानक आग लागली..."
+    placeholder="एका सुंदर जंगलात एक छोटासा पक्षी राहत होता.\nएकदा जंगलात अचानक आग लागली आणि सगळे प्राणी घाबरून पळू लागले..."
 )
 
 if st.button("🚀 अचूक रेडीमेड व्हिडिओ तयार करा"):
     if not audio_file or not gemini_api_key:
         st.error("⚠️ कृपया ऑडिओ फाईल आणि तुमची Gemini API Key दोन्ही द्या!")
     else:
-        with st.spinner("उच्च दर्जाचे AI मॉडेल्स लोड होत आहेत (पहिल्यांदा २ मिनिटे लागतील)..."):
+        with st.spinner("उच्च दर्जाचे SDXL-Turbo मॉडेल लोड होत आहे (पहिल्यांदा २ मिनिटे लागतील)..."):
             whisper_model, sd_pipe = load_models()
             genai.configure(api_key=gemini_api_key)
             gemini = genai.GenerativeModel('gemini-3.5-flash-lite')
@@ -65,55 +64,68 @@ if st.button("🚀 अचूक रेडीमेड व्हिडिओ त�
         original_audio = AudioFileClip("input_audio.mp3")
         total_duration = original_audio.duration
 
-        # --- STEP 1: ACCURATE AUDIO-TO-SCRIPT TIMING ALIGNMENT ---
-        st.info("१/३: आवाजाचा वेग आणि स्क्रिप्टच्या ओळी अचूक जुळवल्या जात आहेत...")
+        # --- STEP 1: EXACT WORD-LEVEL TIMESTAMP ALIGNMENT ---
+        st.info("१/३: प्रत्येक शब्दाच्या अचूक वेळेनुसार सीन टायमिंग जुळवले जात आहे...")
         result = whisper_model.transcribe("input_audio.mp3", language="mr", word_timestamps=True)
         
+        # Collect every spoken word with its exact start & end timestamp
+        all_words = []
+        for seg in result.get("segments", []):
+            if "words" in seg:
+                all_words.extend(seg["words"])
+
         custom_lines = [line.strip() for line in custom_script.split('\n') if line.strip()] if custom_script else []
         scenes_data = []
 
-        if custom_lines:
-            # Find when actual speech starts and ends in the audio
-            segments = result.get("segments", [])
-            speech_start = segments[0]["start"] if segments else 0.0
-            speech_end = segments[-1]["end"] if segments else total_duration
-            active_duration = max(speech_end - speech_start, 1.0)
+        if custom_lines and all_words:
+            line_word_counts = [max(len(line.split()), 1) for line in custom_lines]
+            total_script_words = sum(line_word_counts)
+            total_spoken_words = len(all_words)
 
-            # Distribute time proportionally based on length of each Marathi sentence
-            total_chars = sum(len(line) for line in custom_lines)
-            current_time = 0.0
+            prev_end_time = 0.0
+            cum_words = 0
 
             for idx, line in enumerate(custom_lines):
+                cum_words += line_word_counts[idx]
                 if idx == len(custom_lines) - 1:
-                    dur = total_duration - current_time
+                    end_time = total_duration
                 else:
-                    proportion = len(line) / total_chars
-                    dur = active_duration * proportion
-                    if idx == 0:
-                        dur += speech_start
-                scenes_data.append({"text": line, "duration": max(dur, 1.0)})
-                current_time += dur
-        else:
-            # Fallback if no script pasted: merge very short segments
-            for seg in result.get("segments", []):
-                dur = seg["end"] - seg["start"]
-                if scenes_data and dur < 1.5:
-                    scenes_data[-1]["text"] += " " + seg["text"].strip()
-                    scenes_data[-1]["duration"] += dur
-                else:
-                    scenes_data.append({"text": seg["text"].strip(), "duration": max(dur, 1.0)})
+                    # Find exact spoken word boundary where this line finishes
+                    word_idx = min(int((cum_words / total_script_words) * total_spoken_words) - 1, total_spoken_words - 1)
+                    word_idx = max(word_idx, 0)
+                    end_time = all_words[word_idx]["end"]
+                    # Include half of the pause after the sentence so transition feels natural
+                    if word_idx + 1 < total_spoken_words:
+                        next_start = all_words[word_idx + 1]["start"]
+                        end_time = (end_time + next_start) / 2.0
 
-        # --- STEP 2: FULL-STORY CONTEXT PROMPTS FROM GEMINI ---
-        st.info("२/३: पूर्ण कथेचा संदर्भ घेऊन प्रसंगानुसार AI चित्रे व ॲनिमेशन तयार होत आहे...")
+                dur = max(end_time - prev_end_time, 1.0)
+                scenes_data.append({"text": line, "duration": dur})
+                prev_end_time += dur
+        elif custom_lines:
+            # Fallback if word timestamps unavailable
+            dur_per_line = total_duration / len(custom_lines)
+            for line in custom_lines:
+                scenes_data.append({"text": line, "duration": dur_per_line})
+        else:
+            for seg in result.get("segments", []):
+                dur = max(seg["end"] - seg["start"], 1.0)
+                scenes_data.append({"text": seg["text"].strip(), "duration": dur})
+
+        # --- STEP 2: STRICT SCENE-BY-SCENE ACTION PROMPTS ---
+        st.info("२/३: प्रत्येक ओळीतील नेमक्या कृतीनुसार AI चित्रे तयार होत आहेत...")
         story_lines_list = [s["text"] for s in scenes_data]
         
         prompt_req = f"""
-        You are an expert children's book illustrator. Read this complete Marathi story (list of {len(story_lines_list)} scenes) so you understand the full context and keep characters consistent across every scene:
+        You are an expert children's book storyboard artist. Read these {len(story_lines_list)} Marathi story lines:
         {json.dumps(story_lines_list, ensure_ascii=False)}
 
-        For EACH of the {len(story_lines_list)} scenes, write a clear, detailed English image prompt (15-22 words) showing the exact action and characters in that specific line.
-        Style for all scenes: {art_style}.
-        Do NOT include any text, letters, or watermarks in the image.
+        Write {len(story_lines_list)} highly specific English image prompts (18-25 words each).
+        CRITICAL RULES:
+        1. ONLY depict the exact subjects and physical action mentioned in THAT specific line. Do NOT put the main character in a scene if that line is about other animals or characters!
+        2. Make physical actions visually obvious and close-up (for example: if a bird carries water in its beak, describe "close-up of a cute little blue bird holding a glowing blue water droplet inside its open beak, flying above forest fire flames"; if animals are running away, describe "deer, rabbits, and a baby elephant running in panic away from a burning forest fire").
+        3. Style for all scenes: {art_style}.
+        4. No text, letters, or words inside the image.
         Return ONLY a valid JSON array of {len(story_lines_list)} strings.
         """
         
@@ -123,7 +135,7 @@ if st.button("🚀 अचूक रेडीमेड व्हिडिओ त�
         )
         image_prompts = json.loads(response.text)
 
-        # --- STEP 3: GENERATE IMAGES & SMOOTH CENTER-LOCKED ANIMATION ---
+        # --- STEP 3: GENERATE CRISP ACTION IMAGES & SMOOTH ANIMATION ---
         clips = []
         os.makedirs("scenes", exist_ok=True)
         progress_bar = st.progress(0)
@@ -133,35 +145,33 @@ if st.button("🚀 अचूक रेडीमेड व्हिडिओ त�
             duration = scene["duration"]
             img_prompt = image_prompts[i] if i < len(image_prompts) else f"Cute children cartoon illustration, {art_style}"
 
-            # Generate vertical image (576x1024 -> exact 9:16 ratio)
+            # SDXL-Turbo generates accurate action images in 4 steps (guidance_scale=0.0)
             image = sd_pipe(
-                img_prompt,
-                negative_prompt="text, watermark, blurry, deformed, ugly, extra limbs, two heads, scary, dark",
+                prompt=img_prompt,
                 height=1024,
                 width=576,
-                num_inference_steps=25
+                num_inference_steps=4,
+                guidance_scale=0.0
             ).images[0]
             
             img_path = f"scenes/scene_{i}.png"
             image.save(img_path)
 
-            # Smooth Center-Locked Zoom (Always >= 1.0x so NO black edges appear)
+            # Smooth Center-Locked Zoom Animation
             base_clip = ImageClip(img_path).set_duration(duration).resize((1080, 1920))
             if i % 2 == 0:
-                # Smooth Zoom In (1.00 -> 1.12)
                 anim_clip = base_clip.resize(lambda t, d=duration: 1.0 + 0.12 * (t / d))
             else:
-                # Smooth Zoom Out (1.12 -> 1.00)
                 anim_clip = base_clip.resize(lambda t, d=duration: 1.12 - 0.12 * (t / d))
 
             anim_clip = anim_clip.set_position(('center', 'center'))
 
-            # Clean Marathi Subtitles with dark background box for easy reading
+            # Clean Marathi Subtitles
             txt_clip = TextClip(
                 marathi_text,
                 fontsize=52,
                 color='yellow',
-                bg_color='rgba(0,0,0,0.6)',
+                bg_color='rgba(0,0,0,0.65)',
                 font='NotoSansDevanagari-Bold.ttf',
                 method='caption',
                 size=(940, None)
