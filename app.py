@@ -37,7 +37,7 @@ def load_models():
     return whisper_model, pipe
 
 # --- 4. USER INPUTS ---
-audio_file = st.file_uploader("१. तुमचा रेकॉर्ड केलेला आवाज निवडा (.mp3 / .wav / .m4a)", type=["mp3", "wav", "m4a"])
+audio_file = st.file_uploader("१. तुमचा रेकॉर्ड केलेला आवाज निवडा (.mp3 / .wav / .m4a)", type=["mp3", "wav", "m4a""mp3", "wav", "m4a", "mpeg", "ogg", "opus", "aac"])
 custom_script = st.text_area(
     "२. अचूक मराठी स्क्रिप्ट (ऐच्छिक - Optional):", 
     placeholder="जर तुम्हाला व्हिडिओवर अगदी शुद्ध मराठी शब्द हवे असतील, तर तुमची गोष्ट इथे पेस्ट करा. रिकामे सोडल्यास AI आवाजावरून आपोआप शब्द घेईल."
