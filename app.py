@@ -1,6 +1,7 @@
 import streamlit as st
 import google.generativeai as genai
 import torch
+import numpy as np
 from diffusers import AutoPipelineForText2Image
 from moviepy.editor import ImageClip, AudioFileClip, CompositeVideoClip, concatenate_videoclips
 from PIL import Image, ImageDraw, ImageFont
@@ -10,7 +11,7 @@ import json
 # --- 1. PAGE SETUP ---
 st.set_page_config(page_title="Marathi Kids Shorts AI", page_icon="🎬", layout="centered")
 st.title("🎬 लहान मुलांसाठी बोधकथा Shorts मेकर")
-st.write("प्रत्येक ओळीसमोर माइक दाबून तुमचा आवाज रेकॉर्ड करा आणि अचूक व्हिडिओ बनवा!")
+st.write("प्रत्येक ओळीसमोर माइक दाबून तुमचा आवाज रेकॉर्ड करा — मधला रिकामा गॅप आपोआप कट होईल!")
 
 # --- 2. SIDEBAR SETTINGS ---
 st.sidebar.header("⚙️ सेटिंग्ज")
@@ -36,13 +37,36 @@ def load_image_model():
     ).to("cuda")
     return pipe
 
-# --- HELPER: RENDER PERFECT MARATHI SUBTITLES USING PILLOW ---
+# --- HELPER 1: AUTO-TRIM SILENCE FROM START & END OF AUDIO ---
+def trim_audio_silence(audio_clip, pad_start=0.05, pad_end=0.10):
+    fps = 22050
+    arr = audio_clip.to_soundarray(fps=fps)
+    if arr.ndim > 1:
+        amp = np.max(np.abs(arr), axis=1)
+    else:
+        amp = np.abs(arr)
+
+    max_amp = np.max(amp)
+    if max_amp == 0:
+        return audio_clip
+
+    # Adaptive threshold based on recording volume
+    threshold = max(max_amp * 0.04, 0.015)
+    non_silent = np.where(amp > threshold)[0]
+
+    if len(non_silent) > 0:
+        start_t = max(0.0, (non_silent[0] / fps) - pad_start)
+        end_t = min(audio_clip.duration, (non_silent[-1] / fps) + pad_end)
+        if end_t - start_t > 0.3:
+            return audio_clip.subclip(start_t, end_t)
+    return audio_clip
+
+# --- HELPER 2: RENDER PERFECT MARATHI SUBTITLES USING PILLOW ---
 def create_marathi_subtitle_image(text, output_path, width=1080, height=1920):
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     font = ImageFont.truetype("NotoSansDevanagari-Bold.ttf", 54)
 
-    # Word-wrap text cleanly so it fits inside 900px width
     words = text.split()
     lines = []
     current_line = ""
@@ -64,14 +88,12 @@ def create_marathi_subtitle_image(text, output_path, width=1080, height=1920):
     box_top = 1400
     box_bottom = box_top + total_text_height + (box_padding * 2)
 
-    # Draw semi-transparent dark rounded box behind subtitles
     draw.rounded_rectangle(
         [(60, box_top), (width - 60, box_bottom)],
         radius=25,
         fill=(0, 0, 0, 175)
     )
 
-    # Draw crisp yellow Marathi text with black outline
     y = box_top + box_padding
     for line in lines:
         bbox = draw.textbbox((0, 0), line, font=font)
@@ -94,11 +116,11 @@ st.subheader("पायरी १: गोष्टीच्या ओळी ट�
 
 if "story_text" not in st.session_state:
     st.session_state.story_text = (
-        "एका तळ्याकाठी एक छोटा बेडूक आणि एक कासव मित्र होते.\n"
-        "उन्हाळ्यात तळ्याचे पाणी पूर्ण आटले आणि दोघांनाही तहान लागली.\n"
-        "ते दोघे मिळून जंगलात एका खोल विहिरीजवळ पोहोचले.\n"
-        "कासवाने विचार करून विहिरीत न उडी मारता बाहेरच्या पाटातून पाणी पिले.\n"
-        "तात्पर्य: कोणतेही काम करण्यापूर्वी त्याचा परिणाम नक्की विचारात घ्यावा."
+        "एका नदीकाठी एक छोटी मुंगी पाण्यात बुडत होती.\n"
+        "झाडावर बसलेल्या कबुतराने ते पाहिले आणि पाण्यात एक पान टाकले.\n"
+        "मुंगी त्या पानावर चढली आणि तिचा जीव वाचला.\n"
+        "काही दिवसांनी एका शिकाऱ्याने कबुतरावर नेम धरला, तेव्हा मुंगीने त्याच्या पायाला जोरात चावा घेतला.\n"
+        "तात्पर्य: आपण इतरांना केलेली मदत कधी ना कधी आपल्याला नक्की परत मिळते."
     )
 
 if st.button("✨ AI कडून नवीन ५ ओळींची बोधकथा तयार करा"):
@@ -124,7 +146,7 @@ lines = [line.strip() for line in script_input.split('\n') if line.strip()]
 
 # --- 5. LINE-BY-LINE VOICE RECORDER ---
 st.subheader("पायरी २: प्रत्येक ओळीचा आवाज इथेच रेकॉर्ड करा 🎙️")
-st.info("प्रत्येक ओळीखालील माइक (Mic) बटण दाबून ती ओळ बोला आणि थांबवा.")
+st.info("प्रत्येक ओळीखालील माइक (Mic) बटण दाबून ती ओळ बोला आणि थांबवा (मधला रिकामा गॅप आपोआप निघून जाईल).")
 
 recorded_audios = {}
 for idx, line in enumerate(lines):
@@ -146,8 +168,7 @@ if st.button("🚀 रेडीमेड व्हिडिओ तयार क�
             genai.configure(api_key=gemini_api_key)
             gemini = genai.GenerativeModel('gemini-3.5-flash-lite')
 
-        # Generate exact visual prompts from Gemini
-        st.info("१/२: प्रत्येक ओळीतील नेमक्या कृतीनुसार AI चित्रे तयार होत आहेत...")
+        st.info("१/२: आवाजातील रिकामा गॅप कट करून प्रसंगानुसार AI चित्रे तयार होत आहेत...")
         prompt_req = f"""
         You are an expert children's book illustrator. Read these {len(lines)} Marathi story lines:
         {json.dumps(lines, ensure_ascii=False)}
@@ -157,7 +178,7 @@ if st.button("🚀 रेडीमेड व्हिडिओ तयार क�
         1. Depict ONLY the exact characters and physical action described in THAT specific line.
         2. Make the action very clear and expressive for small kids.
         3. Style: {art_style}.
-        4. No text, letters, or watermarks inside the image.
+        4. No text, letters, or words inside the image.
         Return ONLY a valid JSON array of {len(lines)} strings.
         """
         response = gemini.generate_content(
@@ -168,18 +189,21 @@ if st.button("🚀 रेडीमेड व्हिडिओ तयार क�
 
         os.makedirs("scenes", exist_ok=True)
         clips = []
+        raw_audio_clips = []
         progress_bar = st.progress(0)
 
         for i, line in enumerate(lines):
-            # Save recorded voice for this exact line
             audio_path = f"scenes/voice_{i}.wav"
             with open(audio_path, "wb") as f:
                 f.write(recorded_audios[i].read())
 
-            voice_clip = AudioFileClip(audio_path)
+            raw_voice = AudioFileClip(audio_path)
+            raw_audio_clips.append(raw_voice)
+
+            # Automatically trim leading & trailing silence so lines flow smoothly
+            voice_clip = trim_audio_silence(raw_voice)
             duration = voice_clip.duration
 
-            # Generate visual for this exact line
             img_prompt = image_prompts[i] if i < len(image_prompts) else f"Cute children cartoon illustration, {art_style}"
             image = sd_pipe(
                 prompt=img_prompt,
@@ -192,7 +216,6 @@ if st.button("🚀 रेडीमेड व्हिडिओ तयार क�
             img_path = f"scenes/scene_{i}.png"
             image.save(img_path)
 
-            # Smooth Center-Locked Zoom Animation
             base_clip = ImageClip(img_path).set_duration(duration).resize((1080, 1920))
             if i % 2 == 0:
                 anim_clip = base_clip.resize(lambda t, d=duration: 1.0 + 0.12 * (t / d))
@@ -200,22 +223,23 @@ if st.button("🚀 रेडीमेड व्हिडिओ तयार क�
                 anim_clip = base_clip.resize(lambda t, d=duration: 1.12 - 0.12 * (t / d))
             anim_clip = anim_clip.set_position(('center', 'center'))
 
-            # Render 100% pure Marathi subtitle PNG
             sub_path = f"scenes/sub_{i}.png"
             create_marathi_subtitle_image(line, sub_path)
             sub_clip = ImageClip(sub_path).set_duration(duration)
 
-            # Combine image, subtitles, and exact voice clip
             scene_clip = CompositeVideoClip([anim_clip, sub_clip], size=(1080, 1920)).set_audio(voice_clip)
             clips.append(scene_clip)
             progress_bar.progress((i + 1) / len(lines))
 
-        st.info("२/२: सर्व सीन्स जोडून अंतिम व्हिडिओ तयार होत आहे...")
+        st.info("२/२: सर्व सीन्स सलग जोडून अंतिम व्हिडिओ तयार होत आहे...")
         final_video = concatenate_videoclips(clips, method="compose")
         output_filename = "ready_marathi_short.mp4"
         final_video.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac")
 
-        st.success("🎉 तुमचा नवीन अचूक व्हिडिओ तयार आहे!")
+        for rc in raw_audio_clips:
+            rc.close()
+
+        st.success("🎉 तुमचा सलग आणि अचूक व्हिडिओ तयार आहे!")
         st.video(output_filename)
 
         with open(output_filename, "rb") as file:
