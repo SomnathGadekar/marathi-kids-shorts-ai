@@ -50,7 +50,8 @@ def load_video_model():
         beta_schedule="linear",
         steps_offset=1
     )
-    pipe.enable_vae_slicing()
+    pipe.vae.enable_slicing()
+
     pipe = pipe.to("cuda")
     return pipe
 
