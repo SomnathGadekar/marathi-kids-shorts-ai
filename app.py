@@ -2,16 +2,18 @@ import streamlit as st
 import google.generativeai as genai
 import torch
 import numpy as np
-from diffusers import AutoPipelineForText2Image
-from moviepy.editor import ImageClip, AudioFileClip, CompositeVideoClip, concatenate_videoclips
+from diffusers import MotionAdapter, AnimateDiffPipeline, DDIMScheduler
+from diffusers.utils import export_to_video
+from moviepy.editor import VideoFileClip, ImageClip, AudioFileClip, CompositeVideoClip, concatenate_videoclips
+import moviepy.video.fx.all as vfx
 from PIL import Image, ImageDraw, ImageFont
 import os
 import json
 
 # --- 1. PAGE SETUP ---
 st.set_page_config(page_title="Marathi Kids Shorts AI", page_icon="🎬", layout="centered")
-st.title("🎬 लहान मुलांसाठी बोधकथा Shorts मेकर")
-st.write("प्रत्येक ओळीसमोर माइक दाबून तुमचा आवाज रेकॉर्ड करा — मधला रिकामा गॅप आपोआप कट होईल!")
+st.title("🎬 लहान मुलांसाठी बोधकथा ॲनिमेटेड व्हिडिओ मेकर")
+st.write("आता स्थिर फोटोंऐवजी पात्रे हालचाल करणारे खरे AI कार्टून व्हिडिओ तयार करा!")
 
 # --- 2. SIDEBAR SETTINGS ---
 st.sidebar.header("⚙️ सेटिंग्ज")
@@ -20,37 +22,48 @@ gemini_api_key = st.sidebar.text_input("तुमची Gemini API Key टाक
 art_style = st.sidebar.selectbox(
     "ॲनिमेशन स्टाईल निवडा (दररोज बदला):",
     [
-        "3D Pixar Disney cute cartoon illustration, vibrant colors, expressive characters, cinematic lighting",
-        "Indian traditional watercolor children storybook illustration, warm bright colors, detailed art",
+        "3D Pixar Disney cute cartoon animation, vibrant colors, expressive characters, cinematic lighting",
+        "Indian traditional watercolor children storybook animation, warm bright colors, detailed art",
         "Cute 2D vector flat animation style for kids, bright cheerful colors, clean lines",
-        "Claymation stop-motion cute character style, soft studio lighting, detailed texture"
+        "Claymation stop-motion cute character animation, soft studio lighting, detailed texture"
     ]
 )
 
-# --- 3. LOAD IMAGE AI MODEL (CACHED) ---
+# --- 3. LOAD REAL VIDEO ANIMATION MODEL (ANIMATEDIFF + DREAMSHAPER-8) ---
 @st.cache_resource
-def load_image_model():
-    pipe = AutoPipelineForText2Image.from_pretrained(
-        "stabilityai/sdxl-turbo",
+def load_video_model():
+    adapter = MotionAdapter.from_pretrained(
+        "guoyww/animatediff-motion-adapter-v1-5-2",
+        torch_dtype=torch.float16
+    )
+    pipe = AnimateDiffPipeline.from_pretrained(
+        "Lykon/dreamshaper-8",
+        motion_adapter=adapter,
         torch_dtype=torch.float16,
-        variant="fp16"
-    ).to("cuda")
+        safety_checker=None
+    )
+    pipe.scheduler = DDIMScheduler.from_pretrained(
+        "Lykon/dreamshaper-8",
+        subfolder="scheduler",
+        clip_sample=False,
+        timestep_spacing="linspace",
+        beta_schedule="linear",
+        steps_offset=1
+    )
+    pipe.enable_vae_slicing()
+    pipe = pipe.to("cuda")
     return pipe
 
 # --- HELPER 1: AUTO-TRIM SILENCE FROM START & END OF AUDIO ---
 def trim_audio_silence(audio_clip, pad_start=0.05, pad_end=0.10):
     fps = 22050
     arr = audio_clip.to_soundarray(fps=fps)
-    if arr.ndim > 1:
-        amp = np.max(np.abs(arr), axis=1)
-    else:
-        amp = np.abs(arr)
+    amp = np.max(np.abs(arr), axis=1) if arr.ndim > 1 else np.abs(arr)
 
     max_amp = np.max(amp)
     if max_amp == 0:
         return audio_clip
 
-    # Adaptive threshold based on recording volume
     threshold = max(max_amp * 0.04, 0.015)
     non_silent = np.where(amp > threshold)[0]
 
@@ -131,7 +144,7 @@ if st.button("✨ AI कडून नवीन ५ ओळींची बोध�
         gemini = genai.GenerativeModel('gemini-3.5-flash-lite')
         res = gemini.generate_content(
             "Write a brand new, simple 5-line Marathi moral story (बोधकथा) for small kids. "
-            "Each line must describe a clear visual scene with animals or kids, and the 5th line must start with 'तात्पर्य:'. "
+            "Each line must describe a clear visual action with animals or kids, and the 5th line must start with 'तात्पर्य:'. "
             "Return ONLY the 5 lines in pure Marathi without numbering or extra text."
         )
         st.session_state.story_text = res.text.strip()
@@ -146,7 +159,7 @@ lines = [line.strip() for line in script_input.split('\n') if line.strip()]
 
 # --- 5. LINE-BY-LINE VOICE RECORDER ---
 st.subheader("पायरी २: प्रत्येक ओळीचा आवाज इथेच रेकॉर्ड करा 🎙️")
-st.info("प्रत्येक ओळीखालील माइक (Mic) बटण दाबून ती ओळ बोला आणि थांबवा (मधला रिकामा गॅप आपोआप निघून जाईल).")
+st.info("प्रत्येक ओळीखालील माइक (Mic) बटण दाबून ती ओळ बोला आणि थांबवा (मधला गॅप आपोआप कट होईल).")
 
 recorded_audios = {}
 for idx, line in enumerate(lines):
@@ -156,40 +169,40 @@ for idx, line in enumerate(lines):
         recorded_audios[idx] = audio_val
     st.divider()
 
-# --- 6. GENERATE FINAL VIDEO ---
-if st.button("🚀 रेडीमेड व्हिडिओ तयार करा"):
+# --- 6. GENERATE FINAL REAL-MOTION VIDEO ---
+if st.button("🚀 खरा ॲनिमेटेड व्हिडिओ तयार करा"):
     if not gemini_api_key:
         st.error("⚠️ कृपया डाव्या बाजूला तुमची Gemini API Key टाका!")
     elif len(recorded_audios) < len(lines):
         st.error(f"⚠️ कृपया सर्व {len(lines)} ओळींचा आवाज माइकवर रेकॉर्ड करा! (सध्या {len(recorded_audios)} ओळी रेकॉर्ड झाल्या आहेत).")
     else:
-        with st.spinner("AI इमेज मॉडेल सुरू होत आहे..."):
-            sd_pipe = load_image_model()
+        with st.spinner("AnimateDiff व्हिडिओ मॉडेल लोड होत आहे (पहिल्यांदा २-३ मिनिटे लागतील)..."):
+            video_pipe = load_video_model()
             genai.configure(api_key=gemini_api_key)
             gemini = genai.GenerativeModel('gemini-3.5-flash-lite')
 
-        st.info("१/२: आवाजातील रिकामा गॅप कट करून प्रसंगानुसार AI चित्रे तयार होत आहेत...")
+        st.info("१/२: प्रत्येक ओळीसाठी हालचाल करणारे (Motion) AI व्हिडिओ क्लिप्स तयार होत आहेत...")
         prompt_req = f"""
-        You are an expert children's book illustrator. Read these {len(lines)} Marathi story lines:
+        You are an expert 3D/2D animation director. Read these {len(lines)} Marathi story lines:
         {json.dumps(lines, ensure_ascii=False)}
 
-        Write {len(lines)} highly specific English image prompts (18-25 words each).
+        Write {len(lines)} English text-to-video animation prompts (18-25 words each).
         RULES:
-        1. Depict ONLY the exact characters and physical action described in THAT specific line.
-        2. Make the action very clear and expressive for small kids.
+        1. Describe continuous physical movement and action (e.g., swimming, flying, walking, leaves falling, water rippling) for THAT specific line.
+        2. Depict ONLY the exact characters mentioned in that line.
         3. Style: {art_style}.
-        4. No text, letters, or words inside the image.
+        4. No text, letters, or watermarks.
         Return ONLY a valid JSON array of {len(lines)} strings.
         """
         response = gemini.generate_content(
             prompt_req,
             generation_config=genai.GenerationConfig(response_mime_type="application/json")
         )
-        image_prompts = json.loads(response.text)
+        video_prompts = json.loads(response.text)
 
         os.makedirs("scenes", exist_ok=True)
         clips = []
-        raw_audio_clips = []
+        opened_clips = []
         progress_bar = st.progress(0)
 
         for i, line in enumerate(lines):
@@ -198,30 +211,33 @@ if st.button("🚀 रेडीमेड व्हिडिओ तयार क�
                 f.write(recorded_audios[i].read())
 
             raw_voice = AudioFileClip(audio_path)
-            raw_audio_clips.append(raw_voice)
+            opened_clips.append(raw_voice)
 
-            # Automatically trim leading & trailing silence so lines flow smoothly
             voice_clip = trim_audio_silence(raw_voice)
             duration = voice_clip.duration
 
-            img_prompt = image_prompts[i] if i < len(image_prompts) else f"Cute children cartoon illustration, {art_style}"
-            image = sd_pipe(
-                prompt=img_prompt,
-                height=1024,
-                width=576,
-                num_inference_steps=4,
-                guidance_scale=0.0
-            ).images[0]
+            vid_prompt = video_prompts[i] if i < len(video_prompts) else f"Cute cartoon character moving happily, {art_style}"
+            
+            # Generate 16-frame vertical video animation on T4 GPU
+            output = video_pipe(
+                prompt=vid_prompt,
+                negative_prompt="static, frozen, blurry, watermark, text, deformed, ugly, extra limbs, dark, scary",
+                num_frames=16,
+                width=384,
+                height=672,
+                num_inference_steps=20,
+                guidance_scale=7.5
+            )
+            frames = output.frames[0]
 
-            img_path = f"scenes/scene_{i}.png"
-            image.save(img_path)
+            # Create smooth forward-backward boomerang loop so motion never jerks
+            smooth_frames = frames + frames[::-1][1:-1]
+            raw_vid_path = f"scenes/anim_{i}.mp4"
+            export_to_video(smooth_frames, raw_vid_path, fps=8)
 
-            base_clip = ImageClip(img_path).set_duration(duration).resize((1080, 1920))
-            if i % 2 == 0:
-                anim_clip = base_clip.resize(lambda t, d=duration: 1.0 + 0.12 * (t / d))
-            else:
-                anim_clip = base_clip.resize(lambda t, d=duration: 1.12 - 0.12 * (t / d))
-            anim_clip = anim_clip.set_position(('center', 'center'))
+            anim_clip = VideoFileClip(raw_vid_path).resize((1080, 1920))
+            opened_clips.append(anim_clip)
+            anim_clip = anim_clip.fx(vfx.loop, duration=duration)
 
             sub_path = f"scenes/sub_{i}.png"
             create_marathi_subtitle_image(line, sub_path)
@@ -231,21 +247,6 @@ if st.button("🚀 रेडीमेड व्हिडिओ तयार क�
             clips.append(scene_clip)
             progress_bar.progress((i + 1) / len(lines))
 
-        st.info("२/२: सर्व सीन्स सलग जोडून अंतिम व्हिडिओ तयार होत आहे...")
+        st.info("२/२: सर्व ॲनिमेटेड व्हिडिओ क्लिप्स एकत्र करून अंतिम Short तयार होत आहे...")
         final_video = concatenate_videoclips(clips, method="compose")
-        output_filename = "ready_marathi_short.mp4"
-        final_video.write_videofile(output_filename, fps=24, codec="libx264", audio_codec="aac")
-
-        for rc in raw_audio_clips:
-            rc.close()
-
-        st.success("🎉 तुमचा सलग आणि अचूक व्हिडिओ तयार आहे!")
-        st.video(output_filename)
-
-        with open(output_filename, "rb") as file:
-            st.download_button(
-                label="📥 तयार झालेला व्हिडिओ डाउनलोड करा (.mp4)",
-                data=file,
-                file_name="marathi_bodhkatha_short.mp4",
-                mime="video/mp4"
-            )
+        output_filename = "ready_marathi_animated_short.mp4"
