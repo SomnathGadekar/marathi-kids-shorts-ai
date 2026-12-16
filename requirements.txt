@@ -1,0 +1,8 @@
+streamlit
+openai-whisper
+google-generativeai
+diffusers
+transformers
+accelerate
+torch
+moviepy==1.0.3
