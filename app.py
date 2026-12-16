@@ -2,13 +2,14 @@ import streamlit as st
 import google.generativeai as genai
 import torch
 import numpy as np
+import wave
+import os
+import json
 from diffusers import MotionAdapter, AnimateDiffPipeline, DDIMScheduler
 from diffusers.utils import export_to_video
 from moviepy.editor import VideoFileClip, ImageClip, AudioFileClip, CompositeVideoClip, concatenate_videoclips
 import moviepy.video.fx.all as vfx
 from PIL import Image, ImageDraw, ImageFont
-import os
-import json
 
 # --- 1. PAGE SETUP ---
 st.set_page_config(page_title="Marathi Kids Shorts AI", page_icon="🎬", layout="centered")
@@ -51,28 +52,35 @@ def load_video_model():
         steps_offset=1
     )
     pipe.vae.enable_slicing()
-
     pipe = pipe.to("cuda")
     return pipe
 
-# --- HELPER 1: AUTO-TRIM SILENCE FROM START & END OF AUDIO ---
-def trim_audio_silence(audio_clip, pad_start=0.05, pad_end=0.10):
-    fps = 22050
-    arr = audio_clip.to_soundarray(fps=fps)
-    amp = np.max(np.abs(arr), axis=1) if arr.ndim > 1 else np.abs(arr)
-
-    max_amp = np.max(amp)
-    if max_amp == 0:
-        return audio_clip
-
-    threshold = max(max_amp * 0.04, 0.015)
-    non_silent = np.where(amp > threshold)[0]
-
-    if len(non_silent) > 0:
-        start_t = max(0.0, (non_silent[0] / fps) - pad_start)
-        end_t = min(audio_clip.duration, (non_silent[-1] / fps) + pad_end)
-        if end_t - start_t > 0.3:
-            return audio_clip.subclip(start_t, end_t)
+# --- HELPER 1: AUTO-TRIM SILENCE USING PURE PYTHON WAVE ---
+def trim_audio_silence(audio_path, audio_clip, pad_start=0.05, pad_end=0.10):
+    try:
+        with wave.open(audio_path, 'rb') as wf:
+            fps = wf.getframerate()
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            frames = wf.readframes(wf.getnframes())
+            if sampwidth == 2:
+                arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                if n_channels > 1:
+                    arr = arr.reshape(-1, n_channels)
+                    amp = np.max(np.abs(arr), axis=1)
+                else:
+                    amp = np.abs(arr)
+                max_amp = np.max(amp)
+                if max_amp > 0:
+                    threshold = max(max_amp * 0.04, 0.015)
+                    non_silent = np.where(amp > threshold)[0]
+                    if len(non_silent) > 0:
+                        start_t = max(0.0, (non_silent[0] / fps) - pad_start)
+                        end_t = min(audio_clip.duration, (non_silent[-1] / fps) + pad_end)
+                        if end_t - start_t > 0.3:
+                            return audio_clip.subclip(start_t, end_t)
+    except Exception:
+        pass
     return audio_clip
 
 # --- HELPER 2: RENDER PERFECT MARATHI SUBTITLES USING PILLOW ---
@@ -177,7 +185,7 @@ if st.button("🚀 खरा ॲनिमेटेड व्हिडिओ त�
     elif len(recorded_audios) < len(lines):
         st.error(f"⚠️ कृपया सर्व {len(lines)} ओळींचा आवाज माइकवर रेकॉर्ड करा! (सध्या {len(recorded_audios)} ओळी रेकॉर्ड झाल्या आहेत).")
     else:
-        with st.spinner("AnimateDiff व्हिडिओ मॉडेल लोड होत आहे (पहिल्यांदा २-३ मिनिटे लागतील)..."):
+        with st.spinner("AnimateDiff व्हिडिओ मॉडेल सुरू होत आहे..."):
             video_pipe = load_video_model()
             genai.configure(api_key=gemini_api_key)
             gemini = genai.GenerativeModel('gemini-3.5-flash-lite')
@@ -214,7 +222,7 @@ if st.button("🚀 खरा ॲनिमेटेड व्हिडिओ त�
             raw_voice = AudioFileClip(audio_path)
             opened_clips.append(raw_voice)
 
-            voice_clip = trim_audio_silence(raw_voice)
+            voice_clip = trim_audio_silence(audio_path, raw_voice)
             duration = voice_clip.duration
 
             vid_prompt = video_prompts[i] if i < len(video_prompts) else f"Cute cartoon character moving happily, {art_style}"
@@ -231,7 +239,7 @@ if st.button("🚀 खरा ॲनिमेटेड व्हिडिओ त�
             )
             frames = output.frames[0]
 
-            # Create smooth forward-backward boomerang loop so motion never jerks
+            # Smooth forward-backward loop so motion never jerks
             smooth_frames = frames + frames[::-1][1:-1]
             raw_vid_path = f"scenes/anim_{i}.mp4"
             export_to_video(smooth_frames, raw_vid_path, fps=8)
@@ -241,13 +249,3 @@ if st.button("🚀 खरा ॲनिमेटेड व्हिडिओ त�
             anim_clip = anim_clip.fx(vfx.loop, duration=duration)
 
             sub_path = f"scenes/sub_{i}.png"
-            create_marathi_subtitle_image(line, sub_path)
-            sub_clip = ImageClip(sub_path).set_duration(duration)
-
-            scene_clip = CompositeVideoClip([anim_clip, sub_clip], size=(1080, 1920)).set_audio(voice_clip)
-            clips.append(scene_clip)
-            progress_bar.progress((i + 1) / len(lines))
-
-        st.info("२/२: सर्व ॲनिमेटेड व्हिडिओ क्लिप्स एकत्र करून अंतिम Short तयार होत आहे...")
-        final_video = concatenate_videoclips(clips, method="compose")
-        output_filename = "ready_marathi_animated_short.mp4"
