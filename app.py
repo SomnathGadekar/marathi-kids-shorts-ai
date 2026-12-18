@@ -26,9 +26,9 @@ st.set_page_config(
     page_title="Marathi Kids Shorts 3D AI", page_icon="🎬", layout="centered"
 )
 st.title("🎬 लहान मुलांसाठी 3D बोधकथा कार्टून मेकर")
-st.write("१००% मोफत — स्वच्छ 3D CGI लूक आणि दररोज नवीन व्हिज्युअल व्हरायटीसह!")
+st.write("१००% मोफत — एकच रेकॉर्डिंग, आपोआप कट होणारी शांतता आणि दररोज नवीन 3D लूक!")
 
-# --- 2. DAILY VARIETY PRESETS (AUTOMATICALLY CHANGES EVERY DAY) ---
+# --- 2. DAILY VARIETY PRESETS ---
 DAILY_3D_LOOKS = [
     (
         "Morning Golden Village",
@@ -83,6 +83,13 @@ manual_seed = st.sidebar.number_input(
     max_value=999999,
     value=4242,
 )
+keep_pause_sec = st.sidebar.slider(
+    "ओळींमधील श्वासाचा छोटा गॅप (सेकंद)",
+    min_value=0.05,
+    max_value=0.35,
+    value=0.12,
+    step=0.01,
+)
 
 
 def compute_story_seed(lines_list):
@@ -92,7 +99,7 @@ def compute_story_seed(lines_list):
     return (int(hashlib.sha256(key).hexdigest()[:8], 16) % 900000) + 1000
 
 
-# --- 4. LOAD FAST 3D-CAPABLE SDXL TURBO MODEL (FREE ON COLAB T4) ---
+# --- 4. LOAD MODEL ---
 @st.cache_resource
 def load_cartoon_model():
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -112,36 +119,139 @@ def load_cartoon_model():
     return pipe, device
 
 
-# --- HELPER 1: AUTO-TRIM SILENCE ---
-def trim_audio_silence(audio_path, audio_clip, pad_start=0.05, pad_end=0.10):
-    try:
-        with wave.open(audio_path, "rb") as wf:
-            fps = wf.getframerate()
-            n_channels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            frames = wf.readframes(wf.getnframes())
-            if sampwidth == 2:
-                arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-                if n_channels > 1:
-                    arr = arr.reshape(-1, n_channels)
-                    amp = np.max(np.abs(arr), axis=1)
-                else:
-                    amp = np.abs(arr)
-                max_amp = np.max(amp)
-                if max_amp > 0:
-                    threshold = max(max_amp * 0.04, 0.015)
-                    non_silent = np.where(amp > threshold)[0]
-                    if len(non_silent) > 0:
-                        start_t = max(0.0, (non_silent[0] / fps) - pad_start)
-                        end_t = min(audio_clip.duration, (non_silent[-1] / fps) + pad_end)
-                        if end_t - start_t > 0.3:
-                            return audio_clip.subclip(start_t, end_t)
-    except Exception:
-        pass
-    return audio_clip
+# --- HELPER 1: REMOVE ALL SILENCE GAPS + SPLIT BY LINES ---
+def compress_and_split_full_audio(
+    input_wav,
+    output_wav,
+    story_lines,
+    min_silence_sec=0.32,
+    keep_gap_sec=0.12,
+):
+    n_lines = len(story_lines)
+    with wave.open(input_wav, "rb") as wf:
+        fps = wf.getframerate()
+        n_channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        raw_frames = wf.readframes(wf.getnframes())
+
+    if sampwidth != 2 or fps <= 0 or len(raw_frames) == 0:
+        with open(input_wav, "rb") as src, open(output_wav, "wb") as dst:
+            dst.write(src.read())
+        clip = AudioFileClip(output_wav)
+        total = max(clip.duration, 0.8 * max(n_lines, 1))
+        clip.close()
+        return [total / max(n_lines, 1)] * max(n_lines, 1)
+
+    pcm = np.frombuffer(raw_frames, dtype=np.int16)
+    samples = pcm.reshape(-1, n_channels) if n_channels > 1 else pcm[:, None]
+    mono = np.max(np.abs(samples.astype(np.float32) / 32768.0), axis=1)
+
+    win = max(int(fps * 0.03), 1)
+    n_wins = len(mono) // win
+    if n_wins == 0:
+        with open(input_wav, "rb") as src, open(output_wav, "wb") as dst:
+            dst.write(src.read())
+        clip = AudioFileClip(output_wav)
+        total = max(clip.duration, 0.8)
+        clip.close()
+        return [total / max(n_lines, 1)] * max(n_lines, 1)
+
+    env = np.max(mono[: n_wins * win].reshape(n_wins, win), axis=1)
+    max_env = float(np.max(env))
+    thresh = max(max_env * 0.045, 0.015) if max_env > 0 else 0.015
+    voiced = env > thresh
+
+    speech_runs = []
+    start = None
+    for idx, is_voice in enumerate(voiced):
+        if is_voice and start is None:
+            start = idx
+        elif not is_voice and start is not None:
+            speech_runs.append((start * win, idx * win))
+            start = None
+    if start is not None:
+        speech_runs.append((start * win, len(samples)))
+
+    if not speech_runs:
+        speech_runs = [(0, len(samples))]
+
+    min_sil_samples = int(min_silence_sec * fps)
+    merged = [list(speech_runs[0])]
+    for s_idx, e_idx in speech_runs[1:]:
+        if s_idx - merged[-1][1] < min_sil_samples:
+            merged[-1][1] = e_idx
+        else:
+            merged.append([s_idx, e_idx])
+
+    half_gap = max(int((keep_gap_sec / 2.0) * fps), 1)
+    fade_len = min(int(0.012 * fps), half_gap)
+    out_chunks = []
+    pause_positions_sec = []
+    out_sample_count = 0
+
+    for idx, (s_idx, e_idx) in enumerate(merged):
+        pad_l = (
+            min(half_gap, s_idx)
+            if idx == 0
+            else min(half_gap, s_idx - merged[idx - 1][1])
+        )
+        pad_r = (
+            min(half_gap, len(samples) - e_idx)
+            if idx == len(merged) - 1
+            else min(half_gap, merged[idx + 1][0] - e_idx)
+        )
+        chunk = samples[s_idx - pad_l : e_idx + pad_r].astype(np.float32).copy()
+
+        if fade_len > 1 and len(chunk) > fade_len * 2:
+            ramp_in = np.linspace(0.0, 1.0, fade_len)[:, None]
+            ramp_out = np.linspace(1.0, 0.0, fade_len)[:, None]
+            chunk[:fade_len] *= ramp_in
+            chunk[-fade_len:] *= ramp_out
+
+        out_chunks.append(np.clip(chunk, -32768, 32767).astype(np.int16))
+        out_sample_count += len(chunk)
+        if idx < len(merged) - 1:
+            pause_positions_sec.append(out_sample_count / float(fps))
+
+    tight_audio = np.concatenate(out_chunks, axis=0)
+    with wave.open(output_wav, "wb") as out_wf:
+        out_wf.setnchannels(n_channels)
+        out_wf.setsampwidth(2)
+        out_wf.setframerate(fps)
+        out_wf.writeframes(tight_audio.tobytes())
+
+    total_duration = max(len(tight_audio) / float(fps), 0.8)
+    if n_lines <= 1:
+        return [total_duration]
+
+    char_counts = [max(len(line), 1) for line in story_lines]
+    total_chars = sum(char_counts)
+    ideal_cuts = []
+    acc = 0
+    for c in char_counts[:-1]:
+        acc += c
+        ideal_cuts.append(total_duration * (acc / total_chars))
+
+    used = []
+    for target in ideal_cuts:
+        candidates = [
+            p
+            for p in pause_positions_sec
+            if abs(p - target) <= max(1.6, total_duration / (n_lines * 1.4))
+            and (not used or p > used[-1] + 0.4)
+        ]
+        if candidates:
+            best = min(candidates, key=lambda p: abs(p - target))
+            used.append(best)
+        else:
+            fallback = max(target, (used[-1] + 0.4) if used else 0.4)
+            used.append(min(fallback, total_duration - 0.4))
+
+    bounds = [0.0] + used + [total_duration]
+    return [max(bounds[k + 1] - bounds[k], 0.6) for k in range(n_lines)]
 
 
-# --- HELPER 2: SMOOTH 3D CAMERA MOTION (VARIED PER SCENE) ---
+# --- HELPER 2: SMOOTH 3D CAMERA MOTION ---
 def make_3d_camera_clip(image_path, duration, scene_index, out_w=1080, out_h=1920):
     base_img = Image.open(image_path).convert("RGB")
     work_w, work_h = int(out_w * 1.18), int(out_h * 1.18)
@@ -298,17 +408,11 @@ script_input = st.text_area(
 st.session_state.story_text = script_input
 lines = [line.strip() for line in script_input.split("\n") if line.strip()]
 
-# --- 6. VOICE RECORDER ---
-st.subheader("पायरी २: प्रत्येक ओळीचा आवाज इथेच रेकॉर्ड करा 🎙️")
-st.info("प्रत्येक ओळीखालील माइक बटण दाबून ती ओळ बोला आणि थांबवा.")
+# --- 6. SINGLE VOICE RECORDER ---
+st.subheader("पायरी २: संपूर्ण गोष्ट एकाच वेळी रेकॉर्ड करा 🎙️")
+st.info("वरच्या सर्व ओळी एकदाच सलग वाचा — सुरुवात, मधील आणि शेवटच्या लांब शांत जागा कोड आपोआप कट करेल.")
 
-recorded_audios = {}
-for idx, line in enumerate(lines):
-    st.markdown(f"**ओळ {idx+1}:** {line}")
-    audio_val = st.audio_input(f"🎙️ ओळ {idx+1} रेकॉर्ड करा", key=f"mic_{idx}")
-    if audio_val:
-        recorded_audios[idx] = audio_val
-    st.divider()
+full_audio_val = st.audio_input("🎙️ संपूर्ण गोष्ट एकदाच रेकॉर्ड करा", key="full_story_mic")
 
 # --- 7. GENERATE FINAL 3D VIDEO ---
 if st.button("🚀 स्वच्छ 3D कार्टून व्हिडिओ तयार करा"):
@@ -316,10 +420,8 @@ if st.button("🚀 स्वच्छ 3D कार्टून व्हिड�
         st.error("⚠️ कृपया डाव्या बाजूला तुमची Gemini API Key टाका!")
     elif not lines:
         st.error("⚠️ कृपया किमान १ ओळ टाका!")
-    elif len(recorded_audios) < len(lines):
-        st.error(
-            f"⚠️ कृपया सर्व {len(lines)} ओळींचा आवाज माइकवर रेकॉर्ड करा! (सध्या {len(recorded_audios)} ओळी रेकॉर्ड झाल्या आहेत)."
-        )
+    elif not full_audio_val:
+        st.error("⚠️ कृपया आधी संपूर्ण गोष्टीचा आवाज एकाच वेळी माइकवर रेकॉर्ड करा!")
     elif not torch.cuda.is_available():
         st.error("⚠️ यासाठी Google Colab मध्ये T4 GPU सुरू असणे आवश्यक आहे.")
     else:
@@ -328,6 +430,21 @@ if st.button("🚀 स्वच्छ 3D कार्टून व्हिड�
 
         genai.configure(api_key=gemini_api_key)
         gemini = genai.GenerativeModel(gemini_model_name)
+
+        os.makedirs("scenes", exist_ok=True)
+        raw_audio_path = "scenes/full_voice_raw.wav"
+        tight_audio_path = "scenes/full_voice_tight.wav"
+        with open(raw_audio_path, "wb") as f:
+            f.write(full_audio_val.getvalue())
+
+        scene_durations = compress_and_split_full_audio(
+            raw_audio_path,
+            tight_audio_path,
+            lines,
+            min_silence_sec=0.32,
+            keep_gap_sec=float(keep_pause_sec),
+        )
+        tight_voice = AudioFileClip(tight_audio_path)
 
         st.info("१/२: पात्रांचे एकसारखे 3D रूप आणि वेगवेगळ्या अँगलचे सीन्स तयार होत आहेत...")
         storyboard_req = f"""
@@ -349,22 +466,13 @@ if st.button("🚀 स्वच्छ 3D कार्टून व्हिड�
         )
 
         story_seed = compute_story_seed(lines)
-        os.makedirs("scenes", exist_ok=True)
         clips = []
-        opened_clips = []
+        opened_clips = [tight_voice]
         progress_bar = st.progress(0)
 
         try:
             for i, line in enumerate(lines):
-                audio_path = f"scenes/voice_{i}.wav"
-                with open(audio_path, "wb") as f:
-                    f.write(recorded_audios[i].getvalue())
-
-                raw_voice = AudioFileClip(audio_path)
-                opened_clips.append(raw_voice)
-                voice_clip = trim_audio_silence(audio_path, raw_voice)
-                duration = max(voice_clip.duration, 0.8)
-
+                duration = scene_durations[i]
                 scene_desc = (
                     scene_prompts[i]
                     if i < len(scene_prompts)
@@ -399,18 +507,18 @@ if st.button("🚀 स्वच्छ 3D कार्टून व्हिड�
                 sub_clip = ImageClip(sub_path).set_duration(duration)
                 opened_clips.append(sub_clip)
 
-                scene_clip = CompositeVideoClip([motion_clip, sub_clip]).set_audio(
-                    voice_clip
-                )
-                if i > 0:
-                    scene_clip = scene_clip.crossfadein(0.25)
+                scene_clip = CompositeVideoClip([motion_clip, sub_clip])
                 clips.append(scene_clip)
                 opened_clips.append(scene_clip)
 
                 progress_bar.progress((i + 1) / len(lines))
 
-            st.info("२/२: सर्व 3D सीन्स स्मूथ ट्रान्झिशनसह एकत्र होत आहेत...")
-            final_video = concatenate_videoclips(clips, method="compose", padding=-0.25)
+            st.info("२/२: सर्व 3D सीन्स आणि शांतता कट केलेला आवाज एकत्र होत आहे...")
+            video_track = concatenate_videoclips(clips, method="compose")
+            final_duration = min(video_track.duration, tight_voice.duration)
+            final_video = video_track.subclip(0, final_duration).set_audio(
+                tight_voice.subclip(0, final_duration)
+            )
             output_video_path = "marathi_kids_short.mp4"
             final_video.write_videofile(
                 output_video_path,
@@ -420,6 +528,7 @@ if st.button("🚀 स्वच्छ 3D कार्टून व्हिड�
                 preset="ultrafast",
             )
             final_video.close()
+            video_track.close()
 
             st.success(f"✅ तुमचा 3D मराठी बोधकथा व्हिडिओ तयार आहे! (थीम: {selected_look_name})")
             with open(output_video_path, "rb") as vf:
